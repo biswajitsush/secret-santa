@@ -1,10 +1,10 @@
 # Office Secret Santa
 
-A Secret Santa app any employee can use. People sign in with their mobile number and a one-time code, join an exchange by link or QR code, and the organizer draws names fairly.
+A Secret Santa app any employee can use. The organizer signs in with Google; everyone else joins with just the invite code and their name. The organizer draws names fairly.
 
 ## What it does
 
-- **Mobile number login with OTP.** No passwords. Codes expire after 5 minutes, with limits on retries.
+- **Google sign-in for organizers.** Participants need no account: they join with the code and their name, and get a personal code to get back in on another device.
 - **Organizer setup.** Name, company, office or team, budget, last day to join, exchange day.
 - **Join by link or QR code**, with optional organizer approval for each person.
 - **Fair draw.** Nobody gets themselves. Add "never pair" rules (a manager and their report, a couple). Optionally avoid repeating last year's pairs. The organizer can draw again before confirming, and does not see the pairs.
@@ -22,7 +22,7 @@ A Secret Santa app any employee can use. People sign in with their mobile number
 2. Double-click `start-mac.command` (Mac) or `start-windows.bat` (Windows), or run `node server.js`.
 3. Open http://localhost:3000.
 
-Without an SMS service the app runs in **demo mode**: the login code is shown on screen and reminders are listed in the Organizer tab instead of being sent. To try it with several people, open a private browser window for each person and use different numbers.
+Until `GOOGLE_CLIENT_ID` is set, organizers sign in with just an email address (demo). Without an SMS service, reminders are listed in the Organizer tab instead of being sent; reminders only go to people who add a mobile number in their profile. To try it with several people, open a private browser window for each person and use different numbers.
 
 Data is saved in `data.json` next to `server.js`. Running locally needs no `npm install`.
 
@@ -38,6 +38,13 @@ Free Render apps sleep after a quiet spell; the first visit then takes about 30 
 To send real texts later, add `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_SMS_FROM` (and optionally `TWILIO_WHATSAPP_FROM`). In India, SMS to Indian numbers needs DLT registration of the sender and message template.
 
 Without `DATABASE_URL` the app keeps data in `data.json` next to `server.js`.
+
+## Turn on Google sign-in
+
+1. Go to console.cloud.google.com, create a project, then open **APIs & Services > OAuth consent screen** and set it up as **External** with your app name and email.
+2. Open **Credentials > Create credentials > OAuth client ID**, type **Web application**.
+3. Under **Authorized JavaScript origins** add your app address, for example `https://office-secret-santa.onrender.com` (and `http://localhost:3000` for testing).
+4. Copy the **Client ID** and set it as `GOOGLE_CLIENT_ID` in Render's Environment.
 
 ## Privacy notes
 

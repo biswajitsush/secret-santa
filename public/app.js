@@ -53,7 +53,8 @@ async function route() {
   try { if (!me) me = await api('GET', '/api/me'); }
   catch (e) { me = null; }
   renderNav();
-  if (!me) return viewLogin(p);
+  const jm = p.match(/^\/join\/([\w-]+)$/);
+  if (!me) return jm ? viewJoin(jm[1]) : viewLogin(p);
   if (!me.name) return viewProfile(true);
   let m;
   if (p === '/' || p === '/login') return viewHome();
@@ -67,45 +68,44 @@ async function route() {
 function renderNav() {
   $('.hat').innerHTML = avatar('santa');
   $('#nav').innerHTML = me && me.name ? `<a href="/profile" data-link aria-label="Your profile">${h(me.name)}</a><button id="logout">Log out</button>` : '';
-  const lo = $('#logout'); if (lo) lo.onclick = async () => { await api('POST', '/api/auth/logout'); me = null; go('/'); };
+  const lo = $('#logout'); if (lo) lo.onclick = async () => {
+    if (me.kind !== 'google' && !lo.dataset.sure) { lo.dataset.sure = 1; lo.textContent = 'Log out? Your code: ' + me.key; return; }
+    await api('POST', '/api/auth/logout'); me = null; go('/');
+  };
 }
 
 // ---------- login ----------
 function viewLogin(next) {
+  const demoG = !config.googleClientId;
   app.innerHTML = `<section class="hero">
     <div>
       <h1>Secret Santa for the whole office</h1>
-      <p class="lead">Draw names fairly, share wishlists, chat anonymously with your giftee and reveal it all on exchange day. Sign in with your mobile number, no password needed.</p>
-      <form id="f1" class="card" style="max-width:420px">
-        <label for="phone">Mobile number</label>
-        <input id="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="98765 43210" required>
-        <p class="hint">Numbers without a country code are treated as +${h(config.defaultCountryCode || '91')}.</p>
-        <div id="otpbox" hidden>
-          <label for="code">6-digit code sent by SMS</label>
-          <input id="code" class="otp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="\\d{6}">
-          <div id="demo"></div>
-        </div>
-        <p class="err" id="err"></p>
-        <div class="row"><button id="go">Send code</button><button type="button" class="ghost" id="resend" hidden>Resend</button></div>
+      <p class="lead">Draw names fairly, share wishlists, chat anonymously with your giftee and reveal it all on exchange day.</p>
+      <form id="jf" class="card" style="max-width:440px">
+        <h3>Join an exchange</h3><p class="hint" style="margin-top:0">Got a code from your organizer? No sign-up needed.</p>
+        <div class="row" style="flex-wrap:nowrap"><input id="jc" placeholder="Invite code" aria-label="Invite code" autocapitalize="characters"><button class="pine">Join</button></div>
       </form>
+      <div class="card" style="max-width:440px;margin-top:16px">
+        <h3>Organizing one?</h3><p class="hint" style="margin-top:0">Sign in with Google to create an exchange and draw names.</p>
+        ${demoG ? `<form id="df" class="row" style="flex-wrap:nowrap"><input id="de" type="email" placeholder="you@gmail.com" aria-label="Email"><button>Sign in</button></form><p class="hint">Google sign-in isn't switched on yet, so any email works for now.</p>` : '<div id="gbtn"></div>'}
+        <p class="err" id="err"></p>
+      </div>
+      <details style="max-width:440px;margin-top:12px"><summary class="hint" style="cursor:pointer">Joined before on another phone or computer?</summary>
+        <form id="kf" class="row" style="flex-wrap:nowrap;margin-top:8px"><input id="kc" placeholder="Your personal code" aria-label="Personal code" autocapitalize="characters"><button class="ghost">Continue</button></form><p class="err" id="kerr"></p></details>
     </div>
     <div class="scene">${sceneSVG()}</div></section>`;
-  let stage = 1, phone = '';
-  const f = $('#f1'), err = $('#err');
-  const request = async () => {
-    const r = await api('POST', '/api/auth/request', { phone: $('#phone').value });
-    phone = r.phone; stage = 2; $('#otpbox').hidden = false; $('#resend').hidden = false; $('#go').textContent = 'Log in';
-    $('#demo').innerHTML = r.demoCode ? `<div class="demo">Demo mode: no SMS service is connected yet, so your code is <b>${h(r.demoCode)}</b>.</div>` : '';
-    $('#code').focus();
-  };
-  f.onsubmit = async e => {
-    e.preventDefault(); err.textContent = '';
-    try {
-      if (stage === 1) await request();
-      else { await api('POST', '/api/auth/verify', { phone, code: $('#code').value }); me = null; history.replaceState(null, '', next === '/login' ? '/' : next); route(); }
-    } catch (x) { err.textContent = x.message; }
-  };
-  $('#resend').onclick = async () => { err.textContent = ''; try { await request(); toast('New code sent'); } catch (x) { err.textContent = x.message; } };
+  const after = () => { me = null; route(); };
+  $('#jf').onsubmit = e => { e.preventDefault(); const c = $('#jc').value.trim().replace(/.*\/join\//, ''); if (c) go('/join/' + encodeURIComponent(c)); };
+  $('#kf').onsubmit = async e => { e.preventDefault(); try { await api('POST', '/api/auth/key', { key: $('#kc').value }); after(); } catch (x) { $('#kerr').textContent = x.message; } };
+  if (demoG) $('#df').onsubmit = async e => { e.preventDefault(); try { await api('POST', '/api/auth/demo', { email: $('#de').value }); after(); } catch (x) { $('#err').textContent = x.message; } };
+  else loadGoogle().then(() => {
+    google.accounts.id.initialize({ client_id: config.googleClientId, callback: async r => { try { await api('POST', '/api/auth/google', { credential: r.credential }); after(); } catch (x) { $('#err').textContent = x.message; } } });
+    google.accounts.id.renderButton($('#gbtn'), { theme: 'filled_blue', size: 'large', shape: 'pill', text: 'signin_with' });
+  }).catch(() => { $('#err').textContent = 'Could not load Google sign-in. Check your connection and refresh.'; });
+}
+let gLoad;
+function loadGoogle() {
+  return gLoad ||= new Promise((ok, no) => { const s = document.createElement('script'); s.src = 'https://accounts.google.com/gsi/client'; s.async = true; s.onload = ok; s.onerror = no; document.head.appendChild(s); });
 }
 function sceneSVG() {
   const gifts = [[60, 300, 90, '#c8102e', '#f2b705'], [170, 320, 70, '#f2b705', '#c8102e'], [250, 290, 100, '#fff', '#2f9e44'], [120, 340, 60, '#3b82c4', '#fff']];
@@ -125,17 +125,18 @@ function viewProfile(first) {
   let pick = me.avatar || 'santa';
   app.innerHTML = `<form id="pf" class="card" style="max-width:560px;margin:0 auto">
     <h2>${first ? 'Welcome! Who are you?' : 'Your profile'}</h2>
-    <p class="hint">Signed in as ${h(me.phone)}</p>
+    <p class="hint">${me.kind === 'google' ? 'Signed in as ' + h(me.email) : `Your personal code is <b>${h(me.key)}</b>. Keep it to get back in on another phone or computer.`}</p>
     <label for="nm">Your name, as colleagues know you</label><input id="nm" value="${h(me.name)}" maxlength="40" required>
     <label>Pick your festive avatar</label>
     <div class="avpick">${Object.keys(AV).map(k => `<button type="button" data-av="${k}" aria-pressed="${k === pick}" aria-label="${k}">${avatar(k)}</button>`).join('')}</div>
+    <label for="ph">Mobile number for reminders (optional)</label><input id="ph" type="tel" inputmode="tel" value="${h(me.phone)}" placeholder="98765 43210">
     <label for="nt">Send my reminders by</label>
     <select id="nt"><option value="sms">SMS</option><option value="whatsapp" ${me.notify === 'whatsapp' ? 'selected' : ''}>WhatsApp</option></select>
     <p class="err" id="err"></p><button>${first ? 'Continue' : 'Save'}</button></form>`;
   app.querySelectorAll('[data-av]').forEach(b => b.onclick = () => { pick = b.dataset.av; app.querySelectorAll('[data-av]').forEach(x => x.setAttribute('aria-pressed', x === b)); });
   $('#pf').onsubmit = async e => {
     e.preventDefault();
-    try { await api('PUT', '/api/me', { name: $('#nm').value, avatar: pick, notify: $('#nt').value }); me = null; toast('Saved'); if (first) route(); else go('/'); }
+    try { await api('PUT', '/api/me', { name: $('#nm').value, avatar: pick, notify: $('#nt').value, phone: $('#ph').value }); me = null; toast('Saved'); if (first) route(); else go('/'); }
     catch (x) { $('#err').textContent = x.message; }
   };
 }
@@ -145,8 +146,8 @@ async function viewHome() {
   const groups = await api('GET', '/api/groups');
   const byCo = {};
   groups.forEach(g => (byCo[g.company || 'Other exchanges'] ||= []).push(g));
-  app.innerHTML = `<div class="band"><div class="row">${avatar(me.avatar, 'lg')}<div><h1 style="font-size:34px">Hi ${h(me.name)}</h1><p class="hint" style="margin:0">${groups.length ? `You're in ${groups.length} exchange${groups.length > 1 ? 's' : ''}.` : 'Start an exchange for your team, or join one with a code.'}</p></div></div>
-    <div class="row"><a class="btn" href="/new" data-link>Create an exchange</a><form id="jf" class="row"><input id="jc" placeholder="Invite code" style="width:150px" aria-label="Invite code"><button class="pine">Join</button></form></div></div>
+  app.innerHTML = `<div class="band"><div class="row">${avatar(me.avatar, 'lg')}<div><h1 style="font-size:34px">Hi ${h(me.name)}</h1><p class="hint" style="margin:0">${groups.length ? `You're in ${groups.length} exchange${groups.length > 1 ? 's' : ''}.` : (me.kind === 'google' ? 'Start an exchange for your team, or join one with a code.' : 'Join an exchange with a code from your organizer.')}</p></div></div>
+    <div class="row">${me.kind === 'google' ? '<a class="btn" href="/new" data-link>Create an exchange</a>' : ''}<form id="jf" class="row"><input id="jc" placeholder="Invite code" style="width:150px" aria-label="Invite code"><button class="pine">Join</button></form></div></div>
     ${Object.entries(byCo).map(([co, list]) => `<p class="company">${h(co)}</p><div class="grid">${list.map(card).join('')}</div>`).join('')}`;
   $('#jf').onsubmit = e => { e.preventDefault(); const c = $('#jc').value.trim(); if (c) go('/join/' + encodeURIComponent(c.replace(/.*\/join\//, ''))); };
 }
@@ -181,13 +182,33 @@ function viewCreate() {
 async function viewJoin(code) {
   let g; try { g = await api('GET', '/api/join/' + encodeURIComponent(code)); } catch (x) { app.innerHTML = `<div class="card"><h2>${h(x.message)}</h2><a href="/" data-link>Go home</a></div>`; return; }
   if (g.already) return go('/g/' + g.id);
+  let pick = 'elf';
   app.innerHTML = `<div class="card" style="max-width:560px;margin:0 auto;text-align:center">${avatar(g.organizer.avatar, 'lg')}
     <p class="hint">${h(g.organizer.name)} invited you to</p><h1 style="font-size:36px">${h(g.name)}</h1>
     <p>${h(g.company || '')}${g.office ? ' · ' + h(g.office) : ''}</p>
     <p><b>Budget ${h(g.currency)}${h(g.budget)}</b> · exchange on ${fmtDay(g.exchangeDate)}<br><span class="hint">Join by ${fmtDT(g.joinDeadline)} · ${g.memberCount} joined so far</span></p>
-    <p class="err" id="err"></p>
-    ${g.pending ? '<p><b>Your request is waiting for the organizer to approve it.</b></p>' : g.closed ? '<p><b>This exchange is closed to new people.</b></p>' : `<button id="jb">Join the exchange</button>`}</div>`;
-  const b = $('#jb'); if (b) b.onclick = async () => { try { const r = await api('POST', '/api/join/' + encodeURIComponent(code)); if (r.pending) { toast('Request sent to the organizer'); viewJoin(code); } else { toast("You're in! Add your wishlist."); go('/g/' + r.id + '#wishlist'); } } catch (x) { $('#err').textContent = x.message; } };
+    ${g.pending ? '<p><b>Your request is waiting for the organizer to approve it.</b></p>' : g.closed ? '<p><b>This exchange is closed to new people.</b></p>' :
+      `<form id="jn" style="text-align:left">${g.loggedIn ? '' : `<label for="nm">Your name, as colleagues know you</label><input id="nm" maxlength="40" required autocomplete="name">
+       <label>Pick your festive avatar</label><div class="avpick">${Object.keys(AV).map(k => `<button type="button" data-av="${k}" aria-pressed="${k === pick}" aria-label="${k}">${avatar(k)}</button>`).join('')}</div>`}
+       <p class="err" id="err"></p><button style="width:100%">Join the exchange</button></form>`}</div>
+    <div id="keybox"></div>`;
+  app.querySelectorAll('[data-av]').forEach(b => b.onclick = () => { pick = b.dataset.av; app.querySelectorAll('[data-av]').forEach(x => x.setAttribute('aria-pressed', x === b)); });
+  const f = $('#jn'); if (f) f.onsubmit = async e => {
+    e.preventDefault();
+    try {
+      const r = await api('POST', '/api/join/' + encodeURIComponent(code), g.loggedIn ? {} : { name: $('#nm').value, avatar: pick });
+      me = null;
+      if (r.key) return showKey(r.key, r.pending ? null : r.id);
+      if (r.pending) { toast('Request sent to the organizer'); viewJoin(code); } else { toast("You're in! Add your wishlist."); go('/g/' + r.id + '#wishlist'); }
+    } catch (x) { $('#err').textContent = x.message; }
+  };
+}
+function showKey(key, gid) {
+  app.innerHTML = `<div class="card" style="max-width:520px;margin:0 auto;text-align:center"><h2>${gid ? "You're in! 🎄" : 'Request sent 🎄'}</h2>
+    <p>${gid ? '' : 'The organizer will approve you soon. '}This is your personal code. Take a screenshot or write it down: you need it to get back in on another phone or computer.</p>
+    <p class="code" style="font-size:40px">${h(key)}</p>
+    <button id="ok">${gid ? 'Add my wishlist' : 'OK'}</button></div>`;
+  $('#ok').onclick = () => gid ? go('/g/' + gid + '#wishlist') : go('/');
 }
 
 // ---------- group ----------
