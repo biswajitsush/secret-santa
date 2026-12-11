@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: office-secret-santa
+    runtime: node
+    plan: starter
+    buildCommand: "echo no build needed"
+    startCommand: node server.js
+    envVars:
+      - key: DATA_FILE
+        value: /data/data.json
+      - key: DEFAULT_COUNTRY_CODE
+        value: "91"
+      - key: BASE_URL
+        sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_SMS_FROM
+        sync: false
+      - key: TWILIO_WHATSAPP_FROM
+        sync: false
+    disk:
+      name: santa-data
+      mountPath: /data
+      sizeGB: 1

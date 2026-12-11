@@ -1,0 +1,9 @@
+{
+  "name": "office-secret-santa",
+  "version": "1.0.0",
+  "description": "Secret Santa for the office: mobile OTP login, fair draw, wishlists, anonymous chat, reminders and a big reveal.",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "license": "MIT"
+}

@@ -1,0 +1,469 @@
+// Secret Santa for the office: zero-dependency Node.js server (Node 18+).
+// Run: node server.js   then open http://localhost:3000
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const PORT = Number(process.env.PORT || 3000);
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
+const PUBLIC = path.join(__dirname, 'public');
+const DEFAULT_CC = process.env.DEFAULT_COUNTRY_CODE || '91';
+const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
+const SMS = {
+  sid: process.env.TWILIO_ACCOUNT_SID,
+  token: process.env.TWILIO_AUTH_TOKEN,
+  from: process.env.TWILIO_SMS_FROM,
+  waFrom: process.env.TWILIO_WHATSAPP_FROM,
+};
+const LIVE_SMS = !!(SMS.sid && SMS.token && (SMS.from || SMS.waFrom));
+const DEMO = !LIVE_SMS || process.env.DEMO_MODE === '1';
+
+// ---------- storage ----------
+let db = { users: {}, otps: {}, sessions: {}, groups: {}, messages: [], notifications: [] };
+try { db = Object.assign(db, JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'))); } catch (e) { /* first run */ }
+let saveTimer = null;
+function save() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    const tmp = DATA_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(db));
+    fs.renameSync(tmp, DATA_FILE);
+  }, 50);
+}
+
+const id = (n = 12) => crypto.randomBytes(n).toString('base64url');
+const now = () => Date.now();
+const hash = s => crypto.createHash('sha256').update(s).digest('hex');
+const clean = (s, max = 200) => String(s ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, max);
+const cleanMulti = (s, max = 2000) => String(s ?? '').replace(/[\u0000-\u0009\u000b-\u001f]/g, ' ').trim().slice(0, max);
+
+function normPhone(raw) {
+  let d = String(raw || '').replace(/[^\d+]/g, '');
+  if (d.startsWith('+')) d = d.slice(1).replace(/\+/g, '');
+  else if (d.startsWith('00')) d = d.slice(2);
+  else if (d.length === 10) d = DEFAULT_CC + d;
+  else if (d.length === 11 && d.startsWith('0')) d = DEFAULT_CC + d.slice(1);
+  return /^\d{8,15}$/.test(d) ? '+' + d : null;
+}
+
+// ---------- messaging (SMS / WhatsApp) ----------
+async function sendMessage(phone, text, channel = 'sms', groupId = null) {
+  const note = { id: id(6), to: phone, channel, text, at: now(), groupId, status: 'demo' };
+  db.notifications.push(note);
+  if (db.notifications.length > 5000) db.notifications.splice(0, 1000);
+  save();
+  if (!LIVE_SMS) { console.log(`[demo ${channel}] to ${phone}: ${text}`); return note; }
+  const wa = channel === 'whatsapp' && SMS.waFrom;
+  const body = new URLSearchParams({
+    To: wa ? 'whatsapp:' + phone : phone,
+    From: wa ? 'whatsapp:' + SMS.waFrom : (SMS.from || SMS.waFrom),
+    Body: text,
+  });
+  try {
+    const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${SMS.sid}/Messages.json`, {
+      method: 'POST', body,
+      headers: { Authorization: 'Basic ' + Buffer.from(SMS.sid + ':' + SMS.token).toString('base64') },
+    });
+    note.status = r.ok ? 'sent' : 'failed (' + r.status + ')';
+  } catch (e) { note.status = 'failed (' + e.message + ')'; }
+  save();
+  return note;
+}
+const notifyUser = (u, text, groupId) => sendMessage(u.phone, text, u.notify === 'whatsapp' ? 'whatsapp' : 'sms', groupId);
+
+// ---------- helpers ----------
+function send(res, code, obj, headers = {}) {
+  res.writeHead(code, Object.assign({ 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }, headers));
+  res.end(JSON.stringify(obj));
+}
+class HttpError extends Error { constructor(code, msg) { super(msg); this.code = code; } }
+const fail = (code, msg) => { throw new HttpError(code, msg); };
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', c => { size += c.length; if (size > 64 * 1024) { reject(new HttpError(413, 'Too large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {}); } catch { reject(new HttpError(400, 'Bad JSON')); } });
+    req.on('error', reject);
+  });
+}
+function cookies(req) {
+  const out = {};
+  (req.headers.cookie || '').split(';').forEach(p => { const i = p.indexOf('='); if (i > 0) out[p.slice(0, i).trim()] = decodeURIComponent(p.slice(i + 1).trim()); });
+  return out;
+}
+function currentUser(req) {
+  const t = cookies(req).sid; if (!t) return null;
+  const s = db.sessions[hash(t)];
+  if (!s || s.exp < now()) return null;
+  return db.users[s.userId] || null;
+}
+
+// simple rate limiter
+const hits = new Map();
+function limit(key, max, windowMs) {
+  const t = now(); const arr = (hits.get(key) || []).filter(x => x > t - windowMs);
+  if (arr.length >= max) return false;
+  arr.push(t); hits.set(key, arr); return true;
+}
+
+const pub = u => u && ({ id: u.id, name: u.name || 'New elf', avatar: u.avatar || 'santa' });
+const deadlinePassed = g => g.joinDeadline && new Date(g.joinDeadline).getTime() < now();
+function santaOf(g, uid) { if (!g.assignments) return null; for (const [s, r] of Object.entries(g.assignments)) if (r === uid) return s; return null; }
+function getGroup(gid, user) {
+  const g = db.groups[gid]; if (!g) fail(404, 'Group not found');
+  if (!g.members[user.id]) fail(403, 'You are not in this group');
+  return g;
+}
+const mustOrganize = (g, u) => { if (g.organizerId !== u.id) fail(403, 'Only the organizer can do this'); };
+
+function groupSummary(g, me) {
+  return {
+    id: g.id, name: g.name, company: g.company, office: g.office, budget: g.budget, currency: g.currency,
+    exchangeDate: g.exchangeDate, joinDeadline: g.joinDeadline, memberCount: Object.keys(g.members).length,
+    drawn: !!g.assignments, revealed: !!g.revealed, isOrganizer: g.organizerId === me.id,
+  };
+}
+
+function groupDetail(g, me) {
+  const out = groupSummary(g, me);
+  out.code = g.code;
+  out.inviteUrl = `${BASE_URL}/join/${g.code}`;
+  out.organizer = pub(db.users[g.organizerId]);
+  out.members = Object.keys(g.members).map(uid => pub(db.users[uid]));
+  const mine = g.members[me.id];
+  out.myWishlist = wishOf(mine);
+  out.requireApproval = !!g.requireApproval;
+  out.avoidFrom = g.avoidFrom || null;
+  out.draftReady = !!g.draft;
+  if (g.assignments) {
+    const gid = g.assignments[me.id];
+    const gm = g.members[gid] || {};
+    out.giftee = Object.assign(pub(db.users[gid]), wishOf(gm));
+    out.giftStatus = (g.gifts || {})[me.id] || 'none';
+    const mySanta = santaOf(g, me.id);
+    out.incomingStatus = (g.gifts || {})[mySanta] === 'delivered' ? 'delivered' : 'waiting';
+  }
+  if (g.revealed && g.assignments) {
+    out.pairs = Object.entries(g.assignments).map(([s, r]) => ({ santa: pub(db.users[s]), giftee: pub(db.users[r]) }));
+    out.mySanta = pub(db.users[santaOf(g, me.id)]);
+  }
+  if (g.organizerId === me.id) {
+    out.exclusions = g.exclusions.map(([a, b]) => ({ a: pub(db.users[a]), b: pub(db.users[b]) }));
+    out.drawnAt = g.drawnAt || null;
+    out.pending = Object.keys(g.pending || {}).map(uid => pub(db.users[uid]));
+    if (g.assignments) out.tracking = Object.entries(g.assignments).map(([s, r]) => ({ giftee: pub(db.users[r]), status: (g.gifts || {})[s] || 'none', wishlistDone: !!(g.members[r].wishlist || '').trim() }));
+    out.pastGroups = Object.values(db.groups).filter(x => x.id !== g.id && x.organizerId === me.id && x.assignments).map(x => ({ id: x.id, name: x.name }));
+    out.reminders = g.remindersSent || {};
+    out.outbox = db.notifications.filter(n => n.groupId === g.id).slice(-30).reverse()
+      .map(n => ({ to: maskPhone(n.to), channel: n.channel, text: n.text, at: n.at, status: n.status }));
+  }
+  return out;
+}
+const wishOf = m => ({ wishlist: m.wishlist || '', nogo: m.nogo || '', sizes: m.sizes || '', brands: m.brands || '', dietary: m.dietary || '' });
+const maskPhone = p => p.slice(0, 3) + '•••••' + p.slice(-3);
+
+// derangement with exclusions; randomized backtracking
+function draw(memberIds, exclusions) {
+  const banned = new Set();
+  exclusions.forEach(([a, b]) => { banned.add(a + '>' + b); banned.add(b + '>' + a); });
+  const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const santas = shuffle(memberIds.slice());
+    const used = new Set(); const result = {}; let steps = 0;
+    const solve = i => {
+      if (++steps > 200000) return false;
+      if (i === santas.length) return true;
+      const s = santas[i];
+      for (const r of shuffle(memberIds.slice())) {
+        if (r === s || used.has(r) || banned.has(s + '>' + r)) continue;
+        used.add(r); result[s] = r;
+        if (solve(i + 1)) return true;
+        used.delete(r); delete result[s];
+      }
+      return false;
+    };
+    if (solve(0)) return result;
+  }
+  return null;
+}
+
+// ---------- reminders scheduler ----------
+const DAY = 86400000;
+function fmtDate(d) { return new Date(d + (d.length === 10 ? 'T00:00' : '')).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }); }
+function runReminders() {
+  const t = now();
+  for (const g of Object.values(db.groups)) {
+    g.remindersSent = g.remindersSent || {};
+    const members = Object.keys(g.members).map(u => db.users[u]).filter(Boolean);
+    if (g.joinDeadline && !g.assignments && !g.remindersSent.deadline) {
+      const dl = new Date(g.joinDeadline).getTime();
+      if (dl - t < DAY && dl > t) {
+        g.remindersSent.deadline = t;
+        members.forEach(u => notifyUser(u, `🎅 ${g.name}: joining closes ${fmtDate(g.joinDeadline)}. Add your wishlist now: ${BASE_URL}/g/${g.id}`, g.id));
+        const org = db.users[g.organizerId];
+        if (org) notifyUser(org, `🎅 ${g.name}: ${members.length} people have joined. Run the draw after the deadline: ${BASE_URL}/g/${g.id}`, g.id);
+      }
+    }
+    if (g.exchangeDate && g.assignments && !g.remindersSent.exchange) {
+      const ex = new Date(g.exchangeDate + 'T09:00').getTime();
+      if (ex - t < DAY && ex > t - DAY / 2) {
+        g.remindersSent.exchange = t;
+        members.forEach(u => notifyUser(u, `🎁 ${g.name}: gift exchange is ${fmtDate(g.exchangeDate)}! Budget ${g.currency}${g.budget}. Don't forget your gift. ${BASE_URL}/g/${g.id}`, g.id));
+      }
+    }
+  }
+  save();
+}
+setInterval(runReminders, 10 * 60 * 1000).unref();
+setTimeout(runReminders, 5000).unref();
+
+// ---------- routes ----------
+const routes = [];
+const route = (method, pattern, auth, fn) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '([^/]+)') + '$'), auth, fn });
+
+route('GET', '/api/config', false, () => ({ demo: DEMO, defaultCountryCode: DEFAULT_CC, whatsapp: !!SMS.waFrom || DEMO }));
+
+route('POST', '/api/auth/request', false, async ({ body, ip }) => {
+  const phone = normPhone(body.phone); if (!phone) fail(400, 'Enter a valid mobile number');
+  if (!limit('otp:' + phone, 3, 10 * 60000) || !limit('otpip:' + ip, 20, 60 * 60000)) fail(429, 'Too many codes requested. Try again in a few minutes.');
+  const code = String(crypto.randomInt(100000, 1000000));
+  db.otps[phone] = { hash: hash(phone + code), exp: now() + 5 * 60000, tries: 0 };
+  save();
+  await sendMessage(phone, `${code} is your Secret Santa login code. It expires in 5 minutes. Don't share it.`, 'sms');
+  return { ok: true, phone, demoCode: DEMO ? code : undefined };
+});
+
+route('POST', '/api/auth/verify', false, ({ body, res }) => {
+  const phone = normPhone(body.phone); const o = phone && db.otps[phone];
+  if (!o || o.exp < now()) fail(400, 'Code expired. Request a new one.');
+  if (++o.tries > 5) { delete db.otps[phone]; save(); fail(429, 'Too many wrong tries. Request a new code.'); }
+  if (hash(phone + String(body.code || '').trim()) !== o.hash) { save(); fail(400, 'That code is not right'); }
+  delete db.otps[phone];
+  let user = Object.values(db.users).find(u => u.phone === phone);
+  if (!user) { user = { id: id(9), phone, name: '', avatar: 'santa', notify: 'sms', createdAt: now() }; db.users[user.id] = user; }
+  const token = id(24);
+  db.sessions[hash(token)] = { userId: user.id, exp: now() + 30 * DAY };
+  save();
+  res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 86400}${BASE_URL.startsWith('https') ? '; Secure' : ''}`);
+  return { ok: true };
+});
+
+route('POST', '/api/auth/logout', false, ({ req, res }) => {
+  const t = cookies(req).sid; if (t) { delete db.sessions[hash(t)]; save(); }
+  res.setHeader('Set-Cookie', 'sid=; Path=/; Max-Age=0');
+  return { ok: true };
+});
+
+route('GET', '/api/me', true, ({ user }) => ({ id: user.id, phone: user.phone, name: user.name, avatar: user.avatar, notify: user.notify }));
+route('PUT', '/api/me', true, ({ user, body }) => {
+  if (body.name !== undefined) { const n = clean(body.name, 40); if (!n) fail(400, 'Please enter your name'); user.name = n; }
+  if (body.avatar) user.avatar = clean(body.avatar, 20);
+  if (body.notify) user.notify = body.notify === 'whatsapp' ? 'whatsapp' : 'sms';
+  save(); return { ok: true };
+});
+
+route('GET', '/api/groups', true, ({ user }) => Object.values(db.groups).filter(g => g.members[user.id]).map(g => groupSummary(g, user)));
+
+function applySettings(g, b) {
+  if (b.name !== undefined) { g.name = clean(b.name, 60); if (!g.name) fail(400, 'Give the exchange a name'); }
+  if (b.company !== undefined) g.company = clean(b.company, 60);
+  if (b.office !== undefined) g.office = clean(b.office, 60);
+  if (b.budget !== undefined) { const n = Number(b.budget); if (!(n >= 0 && n < 1e7)) fail(400, 'Budget must be a number'); g.budget = Math.round(n); }
+  if (b.currency !== undefined) g.currency = clean(b.currency, 4) || '₹';
+  if (b.exchangeDate !== undefined) { if (b.exchangeDate && !/^\d{4}-\d{2}-\d{2}$/.test(b.exchangeDate)) fail(400, 'Bad exchange date'); g.exchangeDate = b.exchangeDate; g.remindersSent && delete g.remindersSent.exchange; }
+  if (b.joinDeadline !== undefined) { if (b.joinDeadline && isNaN(new Date(b.joinDeadline))) fail(400, 'Bad deadline'); g.joinDeadline = b.joinDeadline; g.remindersSent && delete g.remindersSent.deadline; }
+  if (b.requireApproval !== undefined) g.requireApproval = !!b.requireApproval;
+  if (b.avoidFrom !== undefined) g.avoidFrom = b.avoidFrom && db.groups[b.avoidFrom] ? b.avoidFrom : null;
+  if (g.exchangeDate && g.joinDeadline && new Date(g.joinDeadline) > new Date(g.exchangeDate + 'T23:59')) fail(400, 'The joining deadline must be before the exchange day');
+}
+
+route('POST', '/api/groups', true, ({ user, body }) => {
+  if (!user.name) fail(400, 'Set your name first');
+  const g = { id: id(8), code: id(5).replace(/[-_]/g, 'x').toUpperCase(), organizerId: user.id, createdAt: now(),
+    members: { [user.id]: { joinedAt: now(), wishlist: '', nogo: '' } }, exclusions: [], assignments: null, revealed: false, remindersSent: {} };
+  applySettings(g, Object.assign({ currency: '₹', budget: 500 }, body));
+  db.groups[g.id] = g; save();
+  return { id: g.id };
+});
+
+route('GET', '/api/groups/:id', true, ({ user, params }) => groupDetail(getGroup(params[0], user), user));
+route('PUT', '/api/groups/:id', true, ({ user, params, body }) => { const g = getGroup(params[0], user); mustOrganize(g, user); applySettings(g, body); save(); return { ok: true }; });
+route('DELETE', '/api/groups/:id', true, ({ user, params }) => { const g = getGroup(params[0], user); mustOrganize(g, user); delete db.groups[g.id]; db.messages = db.messages.filter(m => m.groupId !== g.id); save(); return { ok: true }; });
+
+route('GET', '/api/join/:code', true, ({ user, params }) => {
+  const g = Object.values(db.groups).find(x => x.code === String(params[0]).toUpperCase());
+  if (!g) fail(404, 'No exchange with that code');
+  return Object.assign(groupSummary(g, user), { organizer: pub(db.users[g.organizerId]), already: !!g.members[user.id], pending: !!(g.pending || {})[user.id], closed: !!g.assignments || deadlinePassed(g) });
+});
+route('POST', '/api/join/:code', true, ({ user, params }) => {
+  const g = Object.values(db.groups).find(x => x.code === String(params[0]).toUpperCase());
+  if (!g) fail(404, 'No exchange with that code');
+  if (!user.name) fail(400, 'Set your name first');
+  if (g.members[user.id]) return { id: g.id };
+  if (g.assignments) fail(400, 'Names have already been drawn for this exchange');
+  if (deadlinePassed(g)) fail(400, 'The joining deadline has passed');
+  if (Object.keys(g.members).length >= 500) fail(400, 'This exchange is full');
+  if (g.requireApproval && user.id !== g.organizerId) {
+    g.pending = g.pending || {};
+    if (!g.pending[user.id]) {
+      g.pending[user.id] = now(); save();
+      const org = db.users[g.organizerId];
+      if (org) notifyUser(org, `🎅 ${user.name} asked to join ${g.name}. Approve them in the app: ${BASE_URL}/g/${g.id}`, g.id);
+    }
+    return { pending: true };
+  }
+  g.members[user.id] = { joinedAt: now(), wishlist: '', nogo: '' }; g.draft = null; save();
+  return { id: g.id };
+});
+
+route('PUT', '/api/groups/:id/wishlist', true, ({ user, params, body }) => {
+  const g = getGroup(params[0], user); const m = g.members[user.id];
+  m.wishlist = cleanMulti(body.wishlist, 1500); m.nogo = cleanMulti(body.nogo, 600);
+  m.sizes = clean(body.sizes, 120); m.brands = clean(body.brands, 160); m.dietary = clean(body.dietary, 160); save();
+  return { ok: true };
+});
+
+route('DELETE', '/api/groups/:id/members/:uid', true, ({ user, params }) => {
+  const g = getGroup(params[0], user); const uid = params[1];
+  if (uid !== user.id) mustOrganize(g, user);
+  if (uid === g.organizerId) fail(400, 'The organizer cannot leave. Delete the exchange instead.');
+  if (g.assignments) fail(400, 'Names are already drawn. Reset the draw first.');
+  delete g.members[uid]; g.draft = null; g.exclusions = g.exclusions.filter(([a, b]) => a !== uid && b !== uid); save();
+  return { ok: true };
+});
+
+route('POST', '/api/groups/:id/pending/:uid', true, ({ user, params, body }) => {
+  const g = getGroup(params[0], user); mustOrganize(g, user); const uid = params[1];
+  if (!(g.pending || {})[uid]) fail(404, 'No such request');
+  delete g.pending[uid];
+  const u = db.users[uid];
+  if (body.approve) {
+    if (g.assignments) fail(400, 'Names are already drawn');
+    g.members[uid] = { joinedAt: now(), wishlist: '', nogo: '' }; g.draft = null;
+    if (u) notifyUser(u, `🎄 You're in! ${g.name} approved you. Add your wishlist: ${BASE_URL}/g/${g.id}`, g.id);
+  }
+  save(); return { ok: true };
+});
+route('PUT', '/api/groups/:id/gift', true, ({ user, params, body }) => {
+  const g = getGroup(params[0], user); if (!g.assignments) fail(400, 'Names are not drawn yet');
+  const st = ['none', 'purchased', 'delivered'].includes(body.status) ? body.status : 'none';
+  g.gifts = g.gifts || {}; g.gifts[user.id] = st; save(); return { ok: true };
+});
+
+route('POST', '/api/groups/:id/exclusions', true, ({ user, params, body }) => {
+  const g = getGroup(params[0], user); mustOrganize(g, user);
+  const { a, b } = body;
+  if (!g.members[a] || !g.members[b] || a === b) fail(400, 'Pick two different people');
+  if (g.exclusions.some(([x, y]) => (x === a && y === b) || (x === b && y === a))) fail(400, 'That pair is already excluded');
+  g.exclusions.push([a, b]); save(); return { ok: true };
+});
+route('DELETE', '/api/groups/:id/exclusions/:idx', true, ({ user, params }) => {
+  const g = getGroup(params[0], user); mustOrganize(g, user);
+  g.exclusions.splice(Number(params[1]), 1); save(); return { ok: true };
+});
+
+route('POST', '/api/groups/:id/draw', true, async ({ user, params, body }) => {
+  const g = getGroup(params[0], user); mustOrganize(g, user);
+  if (g.assignments && !body.redo) fail(400, 'Names are already drawn');
+  const ids = Object.keys(g.members);
+  if (ids.length < 3) fail(400, 'You need at least 3 people for a Secret Santa');
+  const bans = g.exclusions.slice();
+  const prev = g.avoidFrom && db.groups[g.avoidFrom];
+  if (prev && prev.assignments) Object.entries(prev.assignments).forEach(([s, r]) => { if (g.members[s] && g.members[r]) bans.push([s, r]); });
+  let a = draw(ids, bans);
+  let note = '';
+  if (!a && prev) { a = draw(ids, g.exclusions); note = 'Some pairs from last time had to repeat.'; }
+  if (!a) fail(400, 'No fair draw is possible with these exclusions. Remove a few and try again.');
+  g.draft = a; g.draftNote = note; save();
+  return { ok: true, people: ids.length, note };
+});
+route('POST', '/api/groups/:id/confirm', true, ({ user, params }) => {
+  const g = getGroup(params[0], user); mustOrganize(g, user);
+  if (!g.draft) fail(400, 'Draw names first');
+  const ids = Object.keys(g.members);
+  if (ids.some(u => !g.draft[u])) { g.draft = null; save(); fail(400, 'People changed since the draw. Draw again.'); }
+  g.assignments = g.draft; g.draft = null; g.drawnAt = now(); g.revealed = false; g.gifts = {};
+  db.messages = db.messages.filter(m => m.groupId !== g.id);
+  save();
+  ids.forEach(uid => { const u = db.users[uid]; if (u) notifyUser(u, `🎅 Names are drawn for ${g.name}! Open the app to see who you're buying for: ${BASE_URL}/g/${g.id}`, g.id); });
+  return { ok: true };
+});
+route('POST', '/api/groups/:id/reset', true, ({ user, params }) => {
+  const g = getGroup(params[0], user); mustOrganize(g, user);
+  g.assignments = null; g.draft = null; g.gifts = {}; g.drawnAt = null; g.revealed = false; db.messages = db.messages.filter(m => m.groupId !== g.id); save();
+  return { ok: true };
+});
+route('POST', '/api/groups/:id/reveal', true, ({ user, params, body }) => {
+  const g = getGroup(params[0], user); mustOrganize(g, user);
+  if (!g.assignments) fail(400, 'Draw names first');
+  g.revealed = body.revealed !== false; save(); return { ok: true };
+});
+route('POST', '/api/groups/:id/remind', true, async ({ user, params, body }) => {
+  const g = getGroup(params[0], user); mustOrganize(g, user);
+  if (!limit('remind:' + g.id, 5, 60 * 60000)) fail(429, 'You can send 5 reminders an hour');
+  const text = clean(body.text, 300) || `🎄 Reminder from ${g.name}: open the Secret Santa app.`;
+  const uids = Object.keys(g.members);
+  for (const uid of uids) { const u = db.users[uid]; if (u) await notifyUser(u, `${text} ${BASE_URL}/g/${g.id}`, g.id); }
+  return { ok: true, sent: uids.length };
+});
+
+// anonymous chat. role "giftee" = I'm the Santa writing to my giftee. role "santa" = I'm writing to my Santa.
+function thread(g, user, role) {
+  if (!g.assignments) fail(400, 'Chat opens after names are drawn');
+  if (role === 'giftee') return { santaId: user.id, me: 'santa' };
+  if (role === 'santa') return { santaId: santaOf(g, user.id), me: 'giftee' };
+  fail(400, 'Bad chat');
+}
+route('GET', '/api/groups/:id/chat/:role', true, ({ user, params }) => {
+  const g = getGroup(params[0], user); const t = thread(g, user, params[1]);
+  return db.messages.filter(m => m.groupId === g.id && m.santaId === t.santaId)
+    .map(m => ({ id: m.id, mine: m.from === t.me, text: m.text, at: m.at }));
+});
+route('POST', '/api/groups/:id/chat/:role', true, ({ user, params, body }) => {
+  const g = getGroup(params[0], user); const t = thread(g, user, params[1]);
+  const text = cleanMulti(body.text, 1000); if (!text) fail(400, 'Write a message');
+  if (!limit('chat:' + user.id, 30, 60000)) fail(429, 'Slow down a little');
+  db.messages.push({ id: id(6), groupId: g.id, santaId: t.santaId, from: t.me, text, at: now() });
+  save(); return { ok: true };
+});
+
+// ---------- static ----------
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json' };
+function serveStatic(req, res, pathname) {
+  let file = path.normalize(path.join(PUBLIC, decodeURIComponent(pathname)));
+  if (!file.startsWith(PUBLIC)) { res.writeHead(403); return res.end(); }
+  if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(PUBLIC, 'index.html');
+  res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin' });
+  fs.createReadStream(file).pipe(res);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  if (!url.pathname.startsWith('/api/')) return serveStatic(req, res, url.pathname);
+  try {
+    const r = routes.find(r => r.method === req.method && r.re.test(url.pathname));
+    if (!r) fail(404, 'Not found');
+    const params = url.pathname.match(r.re).slice(1).map(decodeURIComponent);
+    const user = currentUser(req);
+    if (r.auth && !user) fail(401, 'Please log in');
+    if (req.method !== 'GET' && req.headers['content-type'] && !req.headers['content-type'].includes('application/json')) fail(415, 'JSON only');
+    const body = req.method === 'GET' ? {} : await readBody(req);
+    const ip = req.socket.remoteAddress;
+    const out = await r.fn({ req, res, user, body, params, ip, url });
+    send(res, 200, out);
+  } catch (e) {
+    if (!(e instanceof HttpError)) console.error(e);
+    send(res, e.code || 500, { error: e instanceof HttpError ? e.message : 'Something went wrong' });
+  }
+});
+
+if (require.main === module) {
+  server.listen(PORT, () => {
+    console.log(`🎅 Secret Santa running at ${BASE_URL}`);
+    console.log(DEMO ? '   Demo mode: login codes are shown on screen and texts are logged here, not sent.' : '   Live mode: codes and reminders go out through Twilio.');
+  });
+}
+module.exports = { draw, normPhone, server };
