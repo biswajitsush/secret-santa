@@ -311,6 +311,9 @@ function paneOrganize(g, el) {
       <div class="row"><span class="pill">${tally('none')} not bought</span><span class="pill y">${tally('purchased')} bought</span><span class="pill g">${tally('delivered')} delivered</span></div>
       <ul class="list">${track.map(t => `<li><span>Gift for ${h(t.giftee.name)}${t.wishlistDone ? '' : ' <small class="hint">(no wishlist)</small>'}</span><span class="pill ${t.status === 'delivered' ? 'g' : t.status === 'purchased' ? 'y' : ''}">${({ none: 'Not bought', purchased: 'Bought', delivered: 'Delivered' })[t.status]}</span></li>`).join('')}</ul></div>` : ''}
 
+    ${g.guests.length ? `<div class="card"><h3>Forgotten personal codes</h3><p class="hint">If someone lost their code, make a new one and send it to them privately. Their old code stops working.</p>
+      <ul class="list">${g.members.filter(m => g.guests.includes(m.id)).map(m => `<li><span class="row">${avatar(m.avatar)}${h(m.name)}</span><span class="row"><b class="newkey" id="nk-${h(m.id)}"></b><button class="small ghost" data-nk="${h(m.id)}">New code</button></span></li>`).join('')}</ul></div>` : ''}
+
     <div class="card"><h3>Reminders</h3><p class="hint">Automatic reminders go out a day before the joining deadline and a day before the exchange, by each person's SMS or WhatsApp choice.</p>
       <label for="rt">Send a reminder now</label><input id="rt" maxlength="300" placeholder="🎄 Don't forget to fill in your wishlist!"><p><button class="small pine" id="remind" ${g.withPhone ? '' : 'disabled'}>Send to ${g.withPhone} with a mobile number</button></p><p class="hint">${g.memberCount - g.withPhone} of ${g.memberCount} haven't added a mobile number in their profile, so they won't get texts.</p>
       <h3 style="margin-top:16px">Recent messages${config.demo ? ' (demo: not actually sent)' : ''}</h3>
@@ -330,6 +333,10 @@ function paneOrganize(g, el) {
   const rs = $('#reset'); if (rs) rs.onclick = e => { if (!rs.dataset.sure) { rs.dataset.sure = 1; rs.textContent = 'Tap again: this clears all matches and chats'; return; } act(() => api('POST', `/api/groups/${g.id}/reset`, {}))(e); };
   on('#addex', () => api('POST', `/api/groups/${g.id}/exclusions`, { a: $('#ea').value, b: $('#eb').value }));
   el.querySelectorAll('[data-ex]').forEach(b => b.onclick = act(() => api('DELETE', `/api/groups/${g.id}/exclusions/${b.dataset.ex}`)));
+  el.querySelectorAll('[data-nk]').forEach(b => b.onclick = async () => {
+    if (!b.dataset.sure) { b.dataset.sure = 1; b.textContent = 'Tap again to replace'; return; }
+    try { const r = await api('POST', `/api/groups/${g.id}/members/${b.dataset.nk}/newcode`); document.getElementById('nk-' + b.dataset.nk).textContent = r.key; b.remove(); } catch (x) { toast(x.message); }
+  });
   el.querySelectorAll('[data-rm]').forEach(b => b.onclick = act(() => api('DELETE', `/api/groups/${g.id}/members/${b.dataset.rm}`)));
   $('#remind').onclick = act(async () => { const r = await api('POST', `/api/groups/${g.id}/remind`, { text: $('#rt').value }); toast(`Reminder sent to ${r.sent} people`); });
   $('#sf').onsubmit = async e => { e.preventDefault(); try { await api('PUT', `/api/groups/${g.id}`, readSettings()); toast('Settings saved'); reload(g); } catch (x) { $('#err2').textContent = x.message; } };

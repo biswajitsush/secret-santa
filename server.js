@@ -178,6 +178,7 @@ function groupDetail(g, me) {
   if (g.organizerId === me.id) {
     out.exclusions = g.exclusions.map(([a, b]) => ({ a: pub(db.users[a]), b: pub(db.users[b]) }));
     out.drawnAt = g.drawnAt || null;
+    out.guests = Object.keys(g.members).filter(u => u !== me.id && db.users[u]?.kind !== 'google');
     out.withPhone = Object.keys(g.members).filter(u => db.users[u]?.phone).length;
     out.pending = Object.keys(g.pending || {}).map(uid => pub(db.users[uid]));
     if (g.assignments) out.tracking = Object.entries(g.assignments).map(([s, r]) => ({ giftee: pub(db.users[r]), status: (g.gifts || {})[s] || 'none', wishlistDone: !!(g.members[r].wishlist || '').trim() }));
@@ -418,6 +419,17 @@ route('PUT', '/api/groups/:id/gift', true, ({ user, params, body }) => {
   const g = getGroup(params[0], user); if (!g.assignments) fail(400, 'Names are not drawn yet');
   const st = ['none', 'purchased', 'delivered'].includes(body.status) ? body.status : 'none';
   g.gifts = g.gifts || {}; g.gifts[user.id] = st; save(); return { ok: true };
+});
+
+route('POST', '/api/groups/:id/members/:uid/newcode', true, ({ user, params }) => {
+  const g = getGroup(params[0], user); mustOrganize(g, user);
+  const u = g.members[params[1]] && db.users[params[1]];
+  if (!u) fail(404, 'Person not found');
+  if (u.kind === 'google') fail(400, 'This person signs in with Google');
+  let key; do { key = crypto.randomBytes(6).toString('base64url').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6); } while (key.length < 6 || Object.values(db.users).some(x => x.key === key));
+  u.key = key;
+  for (const [k, v] of Object.entries(db.sessions)) if (v.userId === u.id) delete db.sessions[k];
+  save(); return { key };
 });
 
 route('POST', '/api/groups/:id/exclusions', true, ({ user, params, body }) => {
