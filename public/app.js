@@ -165,13 +165,14 @@ function settingsForm(g = {}, past = []) {
     <div><label for="s-co">Company</label><input id="s-co" value="${h(g.company || '')}" placeholder="Acme Corp" maxlength="60"></div></div>
     <div class="two"><div><label for="s-off">Office, team or department</label><input id="s-off" value="${h(g.office || '')}" placeholder="Bengaluru, 4th floor" maxlength="60"></div>
     <div><label for="s-bud">Gift budget</label><div class="row" style="flex-wrap:nowrap"><input id="s-cur" value="${h(g.currency || '₹')}" style="width:64px" maxlength="4" aria-label="Currency"><input id="s-bud" type="number" min="0" value="${h(g.budget ?? 500)}"></div></div></div>
-    <div class="two"><div><label for="s-dl">Last day to join</label><input id="s-dl" type="datetime-local" value="${h(g.joinDeadline || '')}"></div>
+    <div class="two"><div><label for="s-dl">Last day to join</label><input id="s-dl" type="datetime-local" value="${h(toLocalInput(g.joinDeadline))}"></div>
     <div><label for="s-ex">Gift exchange day</label><input id="s-ex" type="date" value="${h(g.exchangeDate || '')}"></div></div>
     <label><input type="checkbox" id="s-ap" style="width:auto" ${g.requireApproval ? 'checked' : ''}> Organizer approves each person who joins</label>
     ${past.length ? `<label for="s-av">Avoid repeating pairs from</label><select id="s-av"><option value="">Don't check past exchanges</option>${past.map(p => `<option value="${h(p.id)}" ${g.avoidFrom === p.id ? 'selected' : ''}>${h(p.name)}</option>`).join('')}</select>` : ''}`;
 }
+const toLocalInput = v => { if (!v) return ''; const d = new Date(v); if (isNaN(d)) return ''; const p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
 const readSettings = () => ({ name: $('#s-name').value, company: $('#s-co').value, office: $('#s-off').value, currency: $('#s-cur').value, budget: $('#s-bud').value,
-  joinDeadline: $('#s-dl').value, exchangeDate: $('#s-ex').value, requireApproval: $('#s-ap').checked, ...($('#s-av') ? { avoidFrom: $('#s-av').value } : {}) });
+  joinDeadline: $('#s-dl').value ? new Date($('#s-dl').value).toISOString() : '', exchangeDate: $('#s-ex').value, requireApproval: $('#s-ap').checked, ...($('#s-av') ? { avoidFrom: $('#s-av').value } : {}) });
 function viewCreate() {
   app.innerHTML = `<form id="cf" class="card" style="max-width:760px;margin:0 auto"><h2>Create an exchange</h2><p class="hint">You'll be the organizer. You get an invite link and QR code to share next.</p>
     ${settingsForm()}<p class="err" id="err"></p><button>Create and get invite link</button></form>`;
@@ -311,7 +312,7 @@ function paneOrganize(g, el) {
       <ul class="list">${track.map(t => `<li><span>Gift for ${h(t.giftee.name)}${t.wishlistDone ? '' : ' <small class="hint">(no wishlist)</small>'}</span><span class="pill ${t.status === 'delivered' ? 'g' : t.status === 'purchased' ? 'y' : ''}">${({ none: 'Not bought', purchased: 'Bought', delivered: 'Delivered' })[t.status]}</span></li>`).join('')}</ul></div>` : ''}
 
     <div class="card"><h3>Reminders</h3><p class="hint">Automatic reminders go out a day before the joining deadline and a day before the exchange, by each person's SMS or WhatsApp choice.</p>
-      <label for="rt">Send a reminder now</label><input id="rt" maxlength="300" placeholder="🎄 Don't forget to fill in your wishlist!"><p><button class="small pine" id="remind">Send to all ${g.memberCount}</button></p>
+      <label for="rt">Send a reminder now</label><input id="rt" maxlength="300" placeholder="🎄 Don't forget to fill in your wishlist!"><p><button class="small pine" id="remind" ${g.withPhone ? '' : 'disabled'}>Send to ${g.withPhone} with a mobile number</button></p><p class="hint">${g.memberCount - g.withPhone} of ${g.memberCount} haven't added a mobile number in their profile, so they won't get texts.</p>
       <h3 style="margin-top:16px">Recent messages${config.demo ? ' (demo: not actually sent)' : ''}</h3>
       <ul class="list outbox">${g.outbox.map(n => `<li>${h(n.text)}<br><small>${h(n.channel)} to ${h(n.to)} · ${ago(n.at)} · ${h(n.status)}</small></li>`).join('') || '<li class="hint">Nothing sent yet.</li>'}</ul></div>
 

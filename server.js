@@ -10,7 +10,8 @@ const PORT = Number(process.env.PORT || 3000);
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 const PUBLIC = path.join(__dirname, 'public');
 const DEFAULT_CC = process.env.DEFAULT_COUNTRY_CODE || '91';
-const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
+let BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
+const BASE_FIXED = !!process.env.BASE_URL;
 const SMS = {
   sid: process.env.TWILIO_ACCOUNT_SID,
   token: process.env.TWILIO_AUTH_TOKEN,
@@ -177,6 +178,7 @@ function groupDetail(g, me) {
   if (g.organizerId === me.id) {
     out.exclusions = g.exclusions.map(([a, b]) => ({ a: pub(db.users[a]), b: pub(db.users[b]) }));
     out.drawnAt = g.drawnAt || null;
+    out.withPhone = Object.keys(g.members).filter(u => db.users[u]?.phone).length;
     out.pending = Object.keys(g.pending || {}).map(uid => pub(db.users[uid]));
     if (g.assignments) out.tracking = Object.entries(g.assignments).map(([s, r]) => ({ giftee: pub(db.users[r]), status: (g.gifts || {})[s] || 'none', wishlistDone: !!(g.members[r].wishlist || '').trim() }));
     out.pastGroups = Object.values(db.groups).filter(x => x.id !== g.id && x.organizerId === me.id && x.assignments).map(x => ({ id: x.id, name: x.name }));
@@ -186,6 +188,7 @@ function groupDetail(g, me) {
   }
   return out;
 }
+const sameName = (g, name, uid) => Object.keys(g.members).concat(Object.keys(g.pending || {})).some(id => id !== uid && (db.users[id]?.name || '').trim().toLowerCase() === String(name).trim().toLowerCase());
 const wishOf = m => ({ wishlist: m.wishlist || '', nogo: m.nogo || '', sizes: m.sizes || '', brands: m.brands || '', dietary: m.dietary || '' });
 const maskPhone = p => String(p).slice(0, 3) + '•••••' + String(p).slice(-3);
 
@@ -304,7 +307,10 @@ route('POST', '/api/auth/logout', false, ({ req, res }) => {
 
 route('GET', '/api/me', true, ({ user }) => ({ id: user.id, kind: user.kind || 'guest', email: user.email || '', key: user.key || '', phone: user.phone || '', name: user.name, avatar: user.avatar, notify: user.notify }));
 route('PUT', '/api/me', true, ({ user, body }) => {
-  if (body.name !== undefined) { const n = clean(body.name, 40); if (!n) fail(400, 'Please enter your name'); user.name = n; }
+  if (body.name !== undefined) { const n = clean(body.name, 40); if (!n) fail(400, 'Please enter your name');
+    const clash = Object.values(db.groups).find(g => g.members[user.id] && sameName(g, n, user.id));
+    if (clash) fail(400, `Someone in ${clash.name} is already called ${n}. Add your surname or initial.`);
+    user.name = n; }
   if (body.avatar) user.avatar = clean(body.avatar, 20);
   if (body.notify) user.notify = body.notify === 'whatsapp' ? 'whatsapp' : 'sms';
   if (body.phone !== undefined) { if (!String(body.phone).trim()) user.phone = ''; else { const p = normPhone(body.phone); if (!p) fail(400, 'Enter a valid mobile number, or leave it empty'); user.phone = p; } }
@@ -355,6 +361,7 @@ route('POST', '/api/join/:code', false, ({ user, params, body, res, ip }) => {
   if (!user) {
     if (!limit('join:' + ip, 30, 60 * 60000)) fail(429, 'Too many tries. Wait a few minutes.');
     const name = clean(body.name, 40); if (!name) fail(400, 'Please enter your name');
+    if (sameName(g, name, '')) fail(400, `Someone called ${name} has already joined. Add your surname or initial, like "${name} K".`);
     let key; do { key = crypto.randomBytes(6).toString('base64url').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6); } while (key.length < 6 || Object.values(db.users).some(u => u.key === key));
     user = { id: id(9), kind: 'guest', name, avatar: clean(body.avatar, 20) || 'elf', key, notify: 'sms', createdAt: now() };
     db.users[user.id] = user; newKey = key;
@@ -362,6 +369,7 @@ route('POST', '/api/join/:code', false, ({ user, params, body, res, ip }) => {
   }
   if (!user.name) fail(400, 'Set your name first');
   if (g.members[user.id]) return { id: g.id };
+  if (sameName(g, user.name, user.id)) { fail(400, `Someone called ${user.name} has already joined. Add your surname or initial, like "${user.name} K".`); }
   if (g.assignments) fail(400, 'Names have already been drawn for this exchange');
   if (deadlinePassed(g)) fail(400, 'The joining deadline has passed');
   if (Object.keys(g.members).length >= 500) fail(400, 'This exchange is full');
@@ -500,6 +508,7 @@ function serveStatic(req, res, pathname) {
 }
 
 const server = http.createServer(async (req, res) => {
+  if (!BASE_FIXED && req.headers.host && !/^localhost|^127\./.test(req.headers.host)) BASE_URL = (req.headers['x-forwarded-proto'] || 'https').split(',')[0] + '://' + req.headers.host;
   const url = new URL(req.url, 'http://x');
   if (!url.pathname.startsWith('/api/')) return serveStatic(req, res, url.pathname);
   try {
