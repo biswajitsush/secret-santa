@@ -21,16 +21,39 @@ const LIVE_SMS = !!(SMS.sid && SMS.token && (SMS.from || SMS.waFrom));
 const DEMO = !LIVE_SMS || process.env.DEMO_MODE === '1';
 
 // ---------- storage ----------
+// With DATABASE_URL (free Postgres such as Neon or Supabase) data lives in the database.
+// Without it, data is kept in data.json next to this file.
 let db = { users: {}, otps: {}, sessions: {}, groups: {}, messages: [], notifications: [] };
-try { db = Object.assign(db, JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'))); } catch (e) { /* first run */ }
-let saveTimer = null;
+const DATABASE_URL = process.env.DATABASE_URL;
+let pool = null, saveTimer = null, saving = Promise.resolve(), loaded = false;
+async function loadData() {
+  if (DATABASE_URL) {
+    const { Pool } = require('pg');
+    pool = new Pool({ connectionString: DATABASE_URL, ssl: /localhost|127\.0\.0\.1/.test(DATABASE_URL) ? false : { rejectUnauthorized: false }, max: 3 });
+    await pool.query('CREATE TABLE IF NOT EXISTS santa_store (key text PRIMARY KEY, value jsonb NOT NULL, updated_at timestamptz DEFAULT now())');
+    const r = await pool.query("SELECT value FROM santa_store WHERE key = 'main'");
+    if (r.rows[0]) db = Object.assign(db, r.rows[0].value);
+    console.log('   Storage: database');
+  } else {
+    try { db = Object.assign(db, JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'))); } catch (e) { /* first run */ }
+    console.log('   Storage: ' + DATA_FILE);
+  }
+  loaded = true;
+}
 function save() {
+  if (!loaded) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    const tmp = DATA_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(db));
-    fs.renameSync(tmp, DATA_FILE);
-  }, 50);
+    const json = JSON.stringify(db);
+    if (pool) {
+      saving = saving.then(() => pool.query("INSERT INTO santa_store (key, value, updated_at) VALUES ('main', $1, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()", [json]))
+        .catch(e => console.error('Save failed:', e.message));
+    } else {
+      const tmp = DATA_FILE + '.tmp';
+      fs.writeFileSync(tmp, json);
+      fs.renameSync(tmp, DATA_FILE);
+    }
+  }, 300);
 }
 
 const id = (n = 12) => crypto.randomBytes(n).toString('base64url');
@@ -194,7 +217,10 @@ function draw(memberIds, exclusions) {
 const DAY = 86400000;
 function fmtDate(d) { return new Date(d + (d.length === 10 ? 'T00:00' : '')).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }); }
 function runReminders() {
+  if (!loaded) return;
   const t = now();
+  for (const [k, v] of Object.entries(db.sessions)) if (v.exp < t) delete db.sessions[k];
+  for (const [k, v] of Object.entries(db.otps)) if (v.exp < t) delete db.otps[k];
   for (const g of Object.values(db.groups)) {
     g.remindersSent = g.remindersSent || {};
     const members = Object.keys(g.members).map(u => db.users[u]).filter(Boolean);
@@ -461,9 +487,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => {
+  loadData().catch(e => { console.error('Could not load data:', e.message); process.exit(1); }).then(() => server.listen(PORT, () => {
     console.log(`🎅 Secret Santa running at ${BASE_URL}`);
     console.log(DEMO ? '   Demo mode: login codes are shown on screen and texts are logged here, not sent.' : '   Live mode: codes and reminders go out through Twilio.');
-  });
+  }));
 }
 module.exports = { draw, normPhone, server };

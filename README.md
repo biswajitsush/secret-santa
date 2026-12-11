@@ -24,17 +24,20 @@ A Secret Santa app any employee can use. People sign in with their mobile number
 
 Without an SMS service the app runs in **demo mode**: the login code is shown on screen and reminders are listed in the Organizer tab instead of being sent. To try it with several people, open a private browser window for each person and use different numbers.
 
-Data is saved in `data.json` next to `server.js`.
+Data is saved in `data.json` next to `server.js`. Running locally needs no `npm install`.
 
-## Put it online for your office
+## Put it online for free (Render + Neon)
 
-Host it on any Node.js host (Render, Railway, Fly.io, an office server). Set the environment variables from `.env.example`:
+1. **Free database:** sign up at neon.tech (no card needed), create a project, and copy its connection string (starts with `postgresql://`).
+2. **Free hosting:** on render.com choose **New > Blueprint** and pick this repository. Render reads `render.yaml`.
+3. When asked, set `DATABASE_URL` to the Neon connection string. Leave the Twilio fields empty for demo mode.
+4. After it is live, set `BASE_URL` to your Render address (for example `https://office-secret-santa.onrender.com`) under **Environment**.
 
-- `BASE_URL`: the public address, used in invite links and texts.
-- `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_SMS_FROM`, and optionally `TWILIO_WHATSAPP_FROM`: turns on real SMS and WhatsApp. In India, SMS to Indian numbers also needs DLT registration of the sender and message template.
-- Keep `data.json` on a persistent disk so it survives restarts.
+Free Render apps sleep after a quiet spell; the first visit then takes about 30 seconds. Data is safe in the database.
 
-No packages need installing: the server uses only Node's built-in modules.
+To send real texts later, add `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_SMS_FROM` (and optionally `TWILIO_WHATSAPP_FROM`). In India, SMS to Indian numbers needs DLT registration of the sender and message template.
+
+Without `DATABASE_URL` the app keeps data in `data.json` next to `server.js`.
 
 ## Privacy notes
 
