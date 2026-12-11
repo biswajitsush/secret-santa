@@ -19,6 +19,7 @@ const SMS = {
 };
 const LIVE_SMS = !!(SMS.sid && SMS.token && (SMS.from || SMS.waFrom));
 const DEMO = !LIVE_SMS || process.env.DEMO_MODE === '1';
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 
 // ---------- storage ----------
 // With DATABASE_URL (free Postgres such as Neon or Supabase) data lives in the database.
@@ -94,7 +95,7 @@ async function sendMessage(phone, text, channel = 'sms', groupId = null) {
   save();
   return note;
 }
-const notifyUser = (u, text, groupId) => sendMessage(u.phone, text, u.notify === 'whatsapp' ? 'whatsapp' : 'sms', groupId);
+const notifyUser = (u, text, groupId) => u.phone ? sendMessage(u.phone, text, u.notify === 'whatsapp' ? 'whatsapp' : 'sms', groupId) : null;
 
 // ---------- helpers ----------
 function send(res, code, obj, headers = {}) {
@@ -186,7 +187,7 @@ function groupDetail(g, me) {
   return out;
 }
 const wishOf = m => ({ wishlist: m.wishlist || '', nogo: m.nogo || '', sizes: m.sizes || '', brands: m.brands || '', dietary: m.dietary || '' });
-const maskPhone = p => p.slice(0, 3) + '•••••' + p.slice(-3);
+const maskPhone = p => String(p).slice(0, 3) + '•••••' + String(p).slice(-3);
 
 // derangement with exclusions; randomized backtracking
 function draw(memberIds, exclusions) {
@@ -250,30 +251,48 @@ setTimeout(runReminders, 5000).unref();
 const routes = [];
 const route = (method, pattern, auth, fn) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '([^/]+)') + '$'), auth, fn });
 
-route('GET', '/api/config', false, () => ({ demo: DEMO, defaultCountryCode: DEFAULT_CC, whatsapp: !!SMS.waFrom || DEMO }));
+route('GET', '/api/config', false, () => ({ demo: DEMO, googleClientId: GOOGLE_CLIENT_ID, defaultCountryCode: DEFAULT_CC }));
 
-route('POST', '/api/auth/request', false, async ({ body, ip }) => {
-  const phone = normPhone(body.phone); if (!phone) fail(400, 'Enter a valid mobile number');
-  if (!limit('otp:' + phone, 3, 10 * 60000) || !limit('otpip:' + ip, 20, 60 * 60000)) fail(429, 'Too many codes requested. Try again in a few minutes.');
-  const code = String(crypto.randomInt(100000, 1000000));
-  db.otps[phone] = { hash: hash(phone + code), exp: now() + 5 * 60000, tries: 0 };
-  save();
-  await sendMessage(phone, `${code} is your Secret Santa login code. It expires in 5 minutes. Don't share it.`, 'sms');
-  return { ok: true, phone, demoCode: DEMO ? code : undefined };
-});
-
-route('POST', '/api/auth/verify', false, ({ body, res }) => {
-  const phone = normPhone(body.phone); const o = phone && db.otps[phone];
-  if (!o || o.exp < now()) fail(400, 'Code expired. Request a new one.');
-  if (++o.tries > 5) { delete db.otps[phone]; save(); fail(429, 'Too many wrong tries. Request a new code.'); }
-  if (hash(phone + String(body.code || '').trim()) !== o.hash) { save(); fail(400, 'That code is not right'); }
-  delete db.otps[phone];
-  let user = Object.values(db.users).find(u => u.phone === phone);
-  if (!user) { user = { id: id(9), phone, name: '', avatar: 'santa', notify: 'sms', createdAt: now() }; db.users[user.id] = user; }
+function startSession(res, user) {
   const token = id(24);
-  db.sessions[hash(token)] = { userId: user.id, exp: now() + 30 * DAY };
+  db.sessions[hash(token)] = { userId: user.id, exp: now() + 60 * DAY };
   save();
-  res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 86400}${BASE_URL.startsWith('https') ? '; Secure' : ''}`);
+  res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${60 * 86400}${BASE_URL.startsWith('https') ? '; Secure' : ''}`);
+}
+function googleUser(email, name, sub) {
+  email = String(email).toLowerCase();
+  let user = Object.values(db.users).find(u => u.email === email);
+  if (!user) { user = { id: id(9), kind: 'google', email, sub, name: clean(name, 40), avatar: 'santa', notify: 'sms', createdAt: now() }; db.users[user.id] = user; }
+  user.kind = 'google';
+  return user;
+}
+// Organizer sign-in with Google (Google Identity Services ID token)
+route('POST', '/api/auth/google', false, async ({ body, res, ip }) => {
+  if (!GOOGLE_CLIENT_ID) fail(400, 'Google sign-in is not set up yet');
+  if (!limit('g:' + ip, 30, 60 * 60000)) fail(429, 'Too many tries. Wait a few minutes.');
+  const r = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(String(body.credential || '')));
+  const t = await r.json().catch(() => ({}));
+  if (!r.ok || t.aud !== GOOGLE_CLIENT_ID || !['accounts.google.com', 'https://accounts.google.com'].includes(t.iss) || String(t.email_verified) !== 'true' || Number(t.exp) * 1000 < now())
+    fail(401, 'Google sign-in failed. Please try again.');
+  const user = googleUser(t.email, t.name || t.given_name || '', t.sub);
+  startSession(res, user);
+  return { ok: true };
+});
+// Used only while GOOGLE_CLIENT_ID is not set, so the app can be tried.
+route('POST', '/api/auth/demo', false, ({ body, res }) => {
+  if (GOOGLE_CLIENT_ID) fail(400, 'Please sign in with Google');
+  const email = clean(body.email, 120).toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) fail(400, 'Enter a valid email address');
+  startSession(res, googleUser(email, '', null));
+  return { ok: true };
+});
+// Participants come back on another device with their personal code
+route('POST', '/api/auth/key', false, ({ body, res, ip }) => {
+  if (!limit('key:' + ip, 20, 60 * 60000)) fail(429, 'Too many tries. Wait a few minutes.');
+  const key = clean(body.key, 20).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const user = key && Object.values(db.users).find(u => u.key === key);
+  if (!user) fail(400, 'That personal code is not right');
+  startSession(res, user);
   return { ok: true };
 });
 
@@ -283,11 +302,12 @@ route('POST', '/api/auth/logout', false, ({ req, res }) => {
   return { ok: true };
 });
 
-route('GET', '/api/me', true, ({ user }) => ({ id: user.id, phone: user.phone, name: user.name, avatar: user.avatar, notify: user.notify }));
+route('GET', '/api/me', true, ({ user }) => ({ id: user.id, kind: user.kind || 'guest', email: user.email || '', key: user.key || '', phone: user.phone || '', name: user.name, avatar: user.avatar, notify: user.notify }));
 route('PUT', '/api/me', true, ({ user, body }) => {
   if (body.name !== undefined) { const n = clean(body.name, 40); if (!n) fail(400, 'Please enter your name'); user.name = n; }
   if (body.avatar) user.avatar = clean(body.avatar, 20);
   if (body.notify) user.notify = body.notify === 'whatsapp' ? 'whatsapp' : 'sms';
+  if (body.phone !== undefined) { if (!String(body.phone).trim()) user.phone = ''; else { const p = normPhone(body.phone); if (!p) fail(400, 'Enter a valid mobile number, or leave it empty'); user.phone = p; } }
   save(); return { ok: true };
 });
 
@@ -307,6 +327,7 @@ function applySettings(g, b) {
 }
 
 route('POST', '/api/groups', true, ({ user, body }) => {
+  if (user.kind !== 'google') fail(403, 'Organizers sign in with Google to create an exchange');
   if (!user.name) fail(400, 'Set your name first');
   const g = { id: id(8), code: id(5).replace(/[-_]/g, 'x').toUpperCase(), organizerId: user.id, createdAt: now(),
     members: { [user.id]: { joinedAt: now(), wishlist: '', nogo: '' } }, exclusions: [], assignments: null, revealed: false, remindersSent: {} };
@@ -319,14 +340,26 @@ route('GET', '/api/groups/:id', true, ({ user, params }) => groupDetail(getGroup
 route('PUT', '/api/groups/:id', true, ({ user, params, body }) => { const g = getGroup(params[0], user); mustOrganize(g, user); applySettings(g, body); save(); return { ok: true }; });
 route('DELETE', '/api/groups/:id', true, ({ user, params }) => { const g = getGroup(params[0], user); mustOrganize(g, user); delete db.groups[g.id]; db.messages = db.messages.filter(m => m.groupId !== g.id); save(); return { ok: true }; });
 
-route('GET', '/api/join/:code', true, ({ user, params }) => {
+route('GET', '/api/join/:code', false, ({ user, params }) => {
   const g = Object.values(db.groups).find(x => x.code === String(params[0]).toUpperCase());
   if (!g) fail(404, 'No exchange with that code');
-  return Object.assign(groupSummary(g, user), { organizer: pub(db.users[g.organizerId]), already: !!g.members[user.id], pending: !!(g.pending || {})[user.id], closed: !!g.assignments || deadlinePassed(g) });
+  const me = user || { id: '' };
+  return Object.assign(groupSummary(g, me), { organizer: pub(db.users[g.organizerId]), loggedIn: !!user, already: !!g.members[me.id], pending: !!(g.pending || {})[me.id], closed: !!g.assignments || deadlinePassed(g) });
 });
-route('POST', '/api/join/:code', true, ({ user, params }) => {
+route('POST', '/api/join/:code', false, ({ user, params, body, res, ip }) => {
   const g = Object.values(db.groups).find(x => x.code === String(params[0]).toUpperCase());
   if (!g) fail(404, 'No exchange with that code');
+  if (g.assignments) fail(400, 'Names have already been drawn for this exchange');
+  if (deadlinePassed(g)) fail(400, 'The joining deadline has passed');
+  let newKey = null;
+  if (!user) {
+    if (!limit('join:' + ip, 30, 60 * 60000)) fail(429, 'Too many tries. Wait a few minutes.');
+    const name = clean(body.name, 40); if (!name) fail(400, 'Please enter your name');
+    let key; do { key = crypto.randomBytes(6).toString('base64url').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6); } while (key.length < 6 || Object.values(db.users).some(u => u.key === key));
+    user = { id: id(9), kind: 'guest', name, avatar: clean(body.avatar, 20) || 'elf', key, notify: 'sms', createdAt: now() };
+    db.users[user.id] = user; newKey = key;
+    startSession(res, user);
+  }
   if (!user.name) fail(400, 'Set your name first');
   if (g.members[user.id]) return { id: g.id };
   if (g.assignments) fail(400, 'Names have already been drawn for this exchange');
@@ -339,10 +372,10 @@ route('POST', '/api/join/:code', true, ({ user, params }) => {
       const org = db.users[g.organizerId];
       if (org) notifyUser(org, `🎅 ${user.name} asked to join ${g.name}. Approve them in the app: ${BASE_URL}/g/${g.id}`, g.id);
     }
-    return { pending: true };
+    return { pending: true, key: newKey };
   }
   g.members[user.id] = { joinedAt: now(), wishlist: '', nogo: '' }; g.draft = null; save();
-  return { id: g.id };
+  return { id: g.id, key: newKey };
 });
 
 route('PUT', '/api/groups/:id/wishlist', true, ({ user, params, body }) => {
@@ -462,7 +495,7 @@ function serveStatic(req, res, pathname) {
   let file = path.normalize(path.join(PUBLIC, decodeURIComponent(pathname)));
   if (!file.startsWith(PUBLIC)) { res.writeHead(403); return res.end(); }
   if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(PUBLIC, 'index.html');
-  res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin' });
+  res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin' });
   fs.createReadStream(file).pipe(res);
 }
 
@@ -489,7 +522,8 @@ const server = http.createServer(async (req, res) => {
 if (require.main === module) {
   loadData().catch(e => { console.error('Could not load data:', e.message); process.exit(1); }).then(() => server.listen(PORT, () => {
     console.log(`🎅 Secret Santa running at ${BASE_URL}`);
-    console.log(DEMO ? '   Demo mode: login codes are shown on screen and texts are logged here, not sent.' : '   Live mode: codes and reminders go out through Twilio.');
+    console.log(GOOGLE_CLIENT_ID ? '   Organizers sign in with Google.' : '   Google sign-in not set up: organizers sign in with just an email (demo).');
+    console.log(DEMO ? '   Texts are logged, not sent.' : '   Reminders go out through Twilio.');
   }));
 }
 module.exports = { draw, normPhone, server };
