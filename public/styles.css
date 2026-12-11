@@ -40,7 +40,7 @@ label{display:block;font-weight:600;font-size:14px;margin:14px 0 6px}
 .scene svg{width:100%;height:100%;display:block}
 .demo{background:var(--gold);color:#1a1414;border-radius:12px;padding:10px 14px;font-size:14px;margin:12px 0}
 .otp{letter-spacing:.5em;font:600 24px Fredoka,monospace;text-align:center}
-@media(max-width:760px){.hero{grid-template-columns:1fr}.scene{max-width:360px;order:-1}}
+@media(max-width:760px){.hero{grid-template-columns:1fr;min-height:0}.scene{max-width:280px;margin:0 auto;width:100%}}
 
 /* avatars */
 .av{width:44px;height:44px;border-radius:50%;flex:none;display:inline-block}
@@ -106,3 +106,6 @@ body.reveal-mode{background:#0b1a12;color:#fff}
 @keyframes pop{from{transform:scale(.3);opacity:0}}
 .progress{opacity:.7}
 @media(prefers-reduced-motion:reduce){.mystery,.pop{animation:none}}
+
+#gbtn,#gbtn iframe{color-scheme:light}
+#gbtn{min-height:44px}

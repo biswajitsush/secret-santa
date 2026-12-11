@@ -82,25 +82,29 @@ function viewLogin(next) {
       <h1>Secret Santa for the whole office</h1>
       <p class="lead">Draw names fairly, share wishlists, chat anonymously with your giftee and reveal it all on exchange day.</p>
       <form id="jf" class="card" style="max-width:440px">
-        <h3>Join an exchange</h3><p class="hint" style="margin-top:0">Got a code from your organizer? No sign-up needed.</p>
-        <div class="row" style="flex-wrap:nowrap"><input id="jc" placeholder="Invite code" aria-label="Invite code" autocapitalize="characters"><button class="pine">Join</button></div>
+        <h3>Join or come back</h3><p class="hint" style="margin-top:0">Type the <b>invite code</b> from your organizer to join. Already joined? Type your <b>personal code</b> to see your giftee.</p>
+        <div class="row" style="flex-wrap:nowrap"><input id="jc" placeholder="Invite or personal code" aria-label="Invite or personal code" autocapitalize="characters"><button class="pine">Go</button></div>
+        <p class="err" id="kerr"></p>
       </form>
       <div class="card" style="max-width:440px;margin-top:16px">
         <h3>Organizing one?</h3><p class="hint" style="margin-top:0">Sign in with Google to create an exchange and draw names.</p>
         ${demoG ? `<form id="df" class="row" style="flex-wrap:nowrap"><input id="de" type="email" placeholder="you@gmail.com" aria-label="Email"><button>Sign in</button></form><p class="hint">Google sign-in isn't switched on yet, so any email works for now.</p>` : '<div id="gbtn"></div>'}
         <p class="err" id="err"></p>
       </div>
-      <details style="max-width:440px;margin-top:12px"><summary class="hint" style="cursor:pointer">Joined before on another phone or computer?</summary>
-        <form id="kf" class="row" style="flex-wrap:nowrap;margin-top:8px"><input id="kc" placeholder="Your personal code" aria-label="Personal code" autocapitalize="characters"><button class="ghost">Continue</button></form><p class="err" id="kerr"></p></details>
     </div>
     <div class="scene">${sceneSVG()}</div></section>`;
   const after = () => { me = null; route(); };
-  $('#jf').onsubmit = e => { e.preventDefault(); const c = $('#jc').value.trim().replace(/.*\/join\//, ''); if (c) go('/join/' + encodeURIComponent(c)); };
-  $('#kf').onsubmit = async e => { e.preventDefault(); try { await api('POST', '/api/auth/key', { key: $('#kc').value }); after(); } catch (x) { $('#kerr').textContent = x.message; } };
+  $('#jf').onsubmit = async e => {
+    e.preventDefault(); $('#kerr').textContent = '';
+    const c = $('#jc').value.trim().replace(/.*\/join\//, '').replace(/\s/g, '').toUpperCase(); if (!c) return;
+    if (c.length === 6) { try { await api('POST', '/api/auth/key', { key: c }); return after(); } catch (x) { /* maybe an invite code */ } }
+    try { await api('GET', '/api/join/' + encodeURIComponent(c)); go('/join/' + encodeURIComponent(c)); }
+    catch (x) { $('#kerr').textContent = "That code doesn't match an exchange or a person. Check it with your organizer."; }
+  };
   if (demoG) $('#df').onsubmit = async e => { e.preventDefault(); try { await api('POST', '/api/auth/demo', { email: $('#de').value }); after(); } catch (x) { $('#err').textContent = x.message; } };
   else loadGoogle().then(() => {
     google.accounts.id.initialize({ client_id: config.googleClientId, callback: async r => { try { await api('POST', '/api/auth/google', { credential: r.credential }); after(); } catch (x) { $('#err').textContent = x.message; } } });
-    google.accounts.id.renderButton($('#gbtn'), { theme: 'filled_blue', size: 'large', shape: 'pill', text: 'signin_with' });
+    google.accounts.id.renderButton($('#gbtn'), { theme: 'filled_black', size: 'large', shape: 'pill', text: 'signin_with', width: 280 });
   }).catch(() => { $('#err').textContent = 'Could not load Google sign-in. Check your connection and refresh.'; });
 }
 let gLoad;
