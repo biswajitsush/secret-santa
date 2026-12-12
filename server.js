@@ -190,7 +190,7 @@ function groupDetail(g, me) {
   return out;
 }
 const sameName = (g, name, uid) => Object.keys(g.members).concat(Object.keys(g.pending || {})).some(id => id !== uid && (db.users[id]?.name || '').trim().toLowerCase() === String(name).trim().toLowerCase());
-const wishOf = m => ({ wishlist: m.wishlist || '', nogo: m.nogo || '', sizes: m.sizes || '', brands: m.brands || '', dietary: m.dietary || '' });
+const wishOf = m => ({ wishlist: m.wishlist || '', nogo: m.nogo || '', sizes: m.sizes || '', brands: m.brands || '', dietary: m.dietary || '', address: m.address || '' });
 const maskPhone = p => String(p).slice(0, 3) + '•••••' + String(p).slice(-3);
 
 // derangement with exclusions; randomized backtracking
@@ -390,7 +390,7 @@ route('POST', '/api/join/:code', false, ({ user, params, body, res, ip }) => {
 route('PUT', '/api/groups/:id/wishlist', true, ({ user, params, body }) => {
   const g = getGroup(params[0], user); const m = g.members[user.id];
   m.wishlist = cleanMulti(body.wishlist, 1500); m.nogo = cleanMulti(body.nogo, 600);
-  m.sizes = clean(body.sizes, 120); m.brands = clean(body.brands, 160); m.dietary = clean(body.dietary, 160); save();
+  m.sizes = clean(body.sizes, 120); m.brands = clean(body.brands, 160); m.dietary = clean(body.dietary, 160); m.address = cleanMulti(body.address, 400); save();
   return { ok: true };
 });
 

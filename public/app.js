@@ -243,7 +243,8 @@ function paneOverview(g, el) {
 function wishView(w) {
   const parts = [['Wishlist', w.wishlist], ['Sizes', w.sizes], ['Favourite brands', w.brands], ['Food and diet', w.dietary]].filter(p => p[1]);
   return (parts.length ? parts.map(([l, v]) => `<label>${l}</label><div class="wish">${h(v)}</div>`).join('') : '<p class="hint">No wishlist yet. Ask them a question in the chat below!</p>')
-    + (w.nogo ? `<label>Please avoid</label><div class="wish nogo">${h(w.nogo)}</div>` : '');
+    + (w.nogo ? `<label>Please avoid</label><div class="wish nogo">${h(w.nogo)}</div>` : '')
+    + (w.address ? `<label>Send the gift to</label><div class="wish">${h(w.address)}</div>` : '<p class="hint">No delivery address given, so hand the gift over at the office.</p>');
 }
 
 function paneSanta(g, el) {
@@ -264,10 +265,12 @@ function paneWishlist(g, el) {
       <label for="w1">Things you'd love</label><textarea id="w1" maxlength="1500" placeholder="A good paperback thriller&#10;Plants for my desk&#10;Dark chocolate">${h(w.wishlist)}</textarea>
       <div class="two"><div><label for="w3">Sizes</label><input id="w3" maxlength="120" value="${h(w.sizes)}" placeholder="T-shirt M, shoe 9"></div><div><label for="w4">Brands you like</label><input id="w4" maxlength="160" value="${h(w.brands)}" placeholder="Muji, Lego"></div></div>
       <label for="w5">Food and diet</label><input id="w5" maxlength="160" value="${h(w.dietary)}" placeholder="Vegetarian, no nuts">
+      <label for="w6">Delivery address (optional)</label><textarea id="w6" maxlength="400" style="min-height:70px" placeholder="Only if you work remotely or want the gift sent home. Include name, flat, street, city and PIN code.">${h(w.address)}</textarea>
+      <p class="hint">Only your Secret Santa sees this, not the organizer or anyone else.</p>
       <label for="w2">Please avoid (allergies, "no mugs please")</label><textarea id="w2" maxlength="600" style="min-height:70px">${h(w.nogo)}</textarea>
       <p class="err" id="err"></p><button>Save wishlist</button></form>
     <div class="card"><h3>Chat with your Secret Santa</h3>${g.drawn ? `<p class="hint">You don't know who your Santa is, but you can answer their questions and drop hints here. ${g.incomingStatus === 'delivered' ? '<b>Your Santa says your gift is delivered! 🎁</b>' : ''}</p>${chatBox()}` : '<p class="hint">Opens once names are drawn.</p>'}</div></div>`;
-  $('#wf').onsubmit = async e => { e.preventDefault(); try { await api('PUT', `/api/groups/${g.id}/wishlist`, { wishlist: $('#w1').value, nogo: $('#w2').value, sizes: $('#w3').value, brands: $('#w4').value, dietary: $('#w5').value }); toast('Wishlist saved'); } catch (x) { $('#err').textContent = x.message; } };
+  $('#wf').onsubmit = async e => { e.preventDefault(); try { await api('PUT', `/api/groups/${g.id}/wishlist`, { wishlist: $('#w1').value, nogo: $('#w2').value, sizes: $('#w3').value, brands: $('#w4').value, dietary: $('#w5').value, address: $('#w6').value }); toast('Wishlist saved'); } catch (x) { $('#err').textContent = x.message; } };
   if (g.drawn) startChat(g, 'santa');
 }
 

@@ -1,4 +1,4 @@
-:root{color-scheme:light dark;
+:root{color-scheme:dark;
   --red:#c8102e;--red-d:#8f0b20;--pine:#14532d;--gold:#f2b705;
   --bg:light-dark(#ffffff,#0e1726);--card:light-dark(#fff,#16223a);--soft:light-dark(#fdf1f2,#1c2a46);
   --ink:light-dark(#1a1414,#f3f1ee);--mute:light-dark(#6b6060,#a9b0c0);--line:light-dark(#eadede,#2a3a5c)}
